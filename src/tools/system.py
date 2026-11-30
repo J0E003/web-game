@@ -95,29 +95,67 @@ class SystemTools:
                         continue
                     kb = int(re.sub(r"[^0-9]", "", mem) or 0)
                     rows.append((kb, f"  {pid:>7}  {kb / 1024:>10.1f} MB  {pname}"))
-            # Sorted by memory (largest first) and capped: small models can't sort 300 rows,
-            # and the full list wastes thousands of tokens.
+
             rows.sort(key=lambda r: r[0], reverse=True)
             limit = 200 if name_filter else 40
-            header = f"Processes sorted by memory, largest first (top {min(limit, len(rows))} of {len(rows)}):\n" \
-                     "      PID       Memory  Name"
-            return header + "\n" + "\n".join([r[1] for r in rows[:limit]] or ["  (none matched)"])
-        out = _run(["ps", "-eo", "pid,comm,%mem,%cpu", "--sort=-%mem"])
-        if name_filter:
-            out = "\n".join(l for l in out.splitlines() if name_filter.lower() in l.lower())
-        return "Processes:\n" + out[:MAX_OUT]
+            header = (
+                f"Processes sorted by memory, largest first "
+                f"(top {min(limit, len(rows))} of {len(rows)}):\n"
+                "      PID       Memory  Name"
+            )
+            return header + "\n" + "\n".join(
+                [r[1] for r in rows[:limit]] or ["  (none matched)"]
+            )
+
+        # macOS and Linux both support this ps format. Sort in Python
+        # because macOS's BSD ps does not support GNU --sort.
+        out = _run(["ps", "-A", "-o", "pid=", "-o", "%mem=", "-o", "%cpu=", "-o", "comm="])
+        rows = []
+
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                continue
+            pid, mem, cpu, command = parts
+            if name_filter and name_filter.lower() not in command.lower():
+                continue
+            try:
+                rows.append((float(mem), f"{pid:>7}  {mem:>6}%  {cpu:>6}%  {command}"))
+            except ValueError:
+                continue
+
+        rows.sort(key=lambda row: row[0], reverse=True)
+        limit = 200 if name_filter else 40
+        header = (
+            f"Processes sorted by memory, largest first "
+            f"(top {min(limit, len(rows))} of {len(rows)}):\n"
+            "    PID    Memory     CPU  Command"
+        )
+        return header + "\n" + "\n".join(
+            [row[1] for row in rows[:limit]] or ["  (none matched)"]
+        )
 
     def network_interfaces(self) -> str:
         if platform.system() == "Windows":
             return "Network configuration:\n" + _run(["ipconfig", "/all"])[:MAX_OUT]
-        out = _run(["ip", "addr"])
-        if out.startswith("(command failed"):
+
+        if platform.system() == "Darwin":
             out = _run(["ifconfig"])
+        else:
+            out = _run(["ip", "addr"])
+            if out.startswith("(command failed"):
+                out = _run(["ifconfig"])
+
         return "Network configuration:\n" + out[:MAX_OUT]
 
     def list_connections(self) -> str:
         if platform.system() == "Windows":
             return "Active connections (netstat -ano):\n" + _run(["netstat", "-ano"])[:MAX_OUT]
+
+        if platform.system() == "Darwin":
+            # BSD/macOS netstat does not support Linux's -p/-u/-t combination.
+            return "Active connections (netstat -an):\n" + _run(["netstat", "-an"])[:MAX_OUT]
+
         return "Active connections (netstat):\n" + _run(["netstat", "-tunap"])[:MAX_OUT]
 
     def get_env(self, name: str) -> str:

@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
+import time
 import subprocess
 import sys
 import webbrowser
@@ -190,16 +192,56 @@ class WorkspaceTools:
 
     def list_drives(self) -> str:
         results = []
+
+        if sys.platform == "darwin":
+            drives = [Path("/")]
+            volumes = Path("/Volumes")
+            if volumes.is_dir():
+                drives.extend(sorted(
+                    (p for p in volumes.iterdir() if p.is_dir()),
+                    key=lambda p: p.name.casefold(),
+                ))
+
+            for drive in drives:
+                try:
+                    u = shutil.disk_usage(drive)
+                    results.append(
+                        f"Volume {drive}:\n"
+                        f"  Total: {u.total/1024**3:.2f} GB\n"
+                        f"  Used:  {u.used/1024**3:.2f} GB\n"
+                        f"  Free:  {u.free/1024**3:.2f} GB"
+                    )
+                except OSError as exc:
+                    results.append(
+                        f"Volume {drive}:\n  Unable to inspect storage: {exc}"
+                    )
+
+            return (
+                "Available macOS volumes:\n\n" + "\n\n".join(results)
+                if results else "No accessible volumes."
+            )
+
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             drive = Path(f"{letter}:/")
-            if not drive.exists(): continue
+            if not drive.exists():
+                continue
             try:
                 u = shutil.disk_usage(drive)
-                results.append(f"Drive {letter}:\\\n  Total: {u.total/1024**3:.2f} GB\n"
-                               f"  Used:  {u.used/1024**3:.2f} GB\n  Free:  {u.free/1024**3:.2f} GB")
+                results.append(
+                    f"Drive {letter}:\\\\\\n"
+                    f"  Total: {u.total/1024**3:.2f} GB\\n"
+                    f"  Used:  {u.used/1024**3:.2f} GB\\n"
+                    f"  Free:  {u.free/1024**3:.2f} GB"
+                )
             except OSError as exc:
-                results.append(f"Drive {letter}:\\\n  Unable to inspect storage: {exc}")
-        return "Available Windows drives:\n\n" + "\n\n".join(results) if results else "No accessible drives."
+                results.append(
+                    f"Drive {letter}:\\\\\\n  Unable to inspect storage: {exc}"
+                )
+
+        return (
+            "Available Windows drives:\\n\\n" + "\\n\\n".join(results)
+            if results else "No accessible drives."
+        )
 
     # ----- smart location / navigation ------------------------------------
     def _scope_roots(self, scope: str):
@@ -209,7 +251,10 @@ class WorkspaceTools:
         if s in ("home", "user", "profile"):
             return [Path.home()], "home"
         if s in ("drives", "everywhere", "all", "system", "computer"):
-            roots = [Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if Path(f"{c}:/").exists()]
+            if sys.platform == "darwin":
+                roots = [Path("/")]
+            else:
+                roots = [Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if Path(f"{c}:/").exists()]
             return (roots or [self.root]), "drives"
         return [self.resolve_read_path(scope)], "path"
 
@@ -780,7 +825,8 @@ class WorkspaceTools:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         proc = subprocess.Popen(command, cwd=self.root, shell=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, errors="replace",
-                                env=pyenv.workspace_env(self.root), creationflags=creationflags)
+                                env=pyenv.workspace_env(self.root), creationflags=creationflags,
+                                start_new_session=(os.name != "nt"))
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             out = (stdout or "") + ("\n[stderr]\n" + stderr if stderr else "")
@@ -799,21 +845,54 @@ class WorkspaceTools:
 
     @staticmethod
     def _kill_tree(proc) -> None:
-        """Kill the process and all of its children (defeats orphaned grandchildren
-        that keep the output pipe open and would otherwise deadlock communicate())."""
-        if proc.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=15)
-            else:
-                proc.terminate()
+        """Kill the process and its descendants."""
+        if os.name == "nt":
+            if proc.poll() is None:
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except (OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, timeout=15,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            return
+
+        # POSIX commands are launched in a new session; proc.pid is the
+        # process-group ID. Kill the group, not just its shell leader.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return
+
+        # Give the group a moment to exit gracefully, then kill any
+        # remaining descendants even if the shell leader has exited.
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             try:
                 proc.kill()
             except OSError:

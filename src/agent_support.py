@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import json
+import platform
 import py_compile
 import re
 import shutil
@@ -101,7 +102,31 @@ def select_tools(all_schemas: list[dict], text: str, used: set[str] | None = Non
 # System prompt (kept short on purpose: ~300 tokens instead of ~1400)
 # --------------------------------------------------------------------------- #
 def build_system_prompt(workspace, extra_tools_hint: str = "", name: str = "Forge") -> str:
-    return f"""You are {name}, an autonomous coding agent with REAL access to this Windows computer through tools.
+    system_name = platform.system()
+
+    if system_name == "Windows":
+        shell_instruction = "Commands run in Windows cmd.exe: quote with double quotes, not single quotes."
+        crash_instruction = (
+            'To diagnose a crashing game/app/PC call diagnose_crashes (app=name) FIRST, '
+            'then explain the cause it found and the fix. For other PC questions use '
+            'system_info, list_processes, or run_command with PowerShell, e.g. '
+            'powershell -NoProfile -Command "Get-WinEvent -LogName Application -MaxEvents 30 | '
+            'Where-Object LevelDisplayName -eq \'Error\' | '
+            'Format-List TimeCreated,ProviderName,Message".'
+        )
+    else:
+        shell_instruction = (
+            "Commands run in the system shell (macOS/Linux: normally zsh or bash). "
+            "Use POSIX quoting with single quotes where appropriate. Do not use cmd.exe "
+            "or PowerShell commands unless explicitly running them on a Windows machine."
+        )
+        crash_instruction = (
+            "For system and process diagnostics use system_info, list_processes, and "
+            "run_command with native macOS/Linux commands. The diagnose_crashes tool "
+            "uses Windows Event Logs and is only applicable to Windows."
+        )
+
+    return f"""You are {name}, an autonomous coding agent with REAL access to this {system_name} computer through tools.
 You are NOT a text-only chatbot. Never say you cannot access the machine, files, images or commands -
 call a tool instead. Workspace root: {workspace} (use paths relative to it).
 
@@ -162,9 +187,9 @@ How to work:
 5. If the user asked a question, ANSWER it in your final message with the real values you found
    (do not write them to a file unless asked). Otherwise finish with 2-4 lines: what you did, how
    you verified it, anything still failing.
-To diagnose a crashing game/app/PC call diagnose_crashes (app=name) FIRST, then explain the cause it
-found and the fix. For other PC questions use system_info, list_processes, or run_command with PowerShell, e.g. powershell -NoProfile -Command "Get-WinEvent -LogName Application -MaxEvents 30 | Where-Object LevelDisplayName -eq 'Error' | Format-List TimeCreated,ProviderName,Message".
-Commands run in Windows cmd.exe: quote with double quotes, not single quotes. Python packages:
+{crash_instruction}
+
+{shell_instruction} Python packages:
 install_dependency installs into the workspace .venv, and run_command/start_server use it automatically.
 Python web servers: end the file with  if __name__ == "__main__": app.run(port=PORT)  and start_server
 "python FILE.py". Static sites: start_server "python -m http.server PORT". Write ALL files first, then

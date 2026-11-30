@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 APP_DIR_NAME = "LocalAICodeAgent"
 
 DEFAULTS: dict = {
-    # Active provider: "ollama" | "openai" | "anthropic"
+    # Active provider: "ollama" | "openai" | "anthropic" | "dgx"
     "provider": "ollama",
 
     # Local Ollama. Default to a capable tool-calling coder model; if it is not
@@ -76,11 +77,21 @@ ANTHROPIC_MODEL_SUGGESTIONS = [
 
 
 def config_dir() -> Path:
-    base = os.environ.get("APPDATA")
-    if base:
-        d = Path(base) / APP_DIR_NAME
+    if sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / APP_DIR_NAME
+        legacy = Path.home() / f".{APP_DIR_NAME.lower()}"
+
+        # Preserve existing settings and conversation data during migration.
+        if legacy.is_dir() and not d.exists():
+            d.parent.mkdir(parents=True, exist_ok=True)
+            legacy.replace(d)
     else:
-        d = Path.home() / f".{APP_DIR_NAME.lower()}"
+        base = os.environ.get("APPDATA")
+        if base:
+            d = Path(base) / APP_DIR_NAME
+        else:
+            d = Path.home() / f".{APP_DIR_NAME.lower()}"
+
     d.mkdir(parents=True, exist_ok=True)
     return d
 

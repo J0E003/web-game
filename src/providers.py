@@ -409,10 +409,82 @@ class AnthropicProvider(BaseProvider):
         return {"role": "assistant", "content": "".join(text_parts), "tool_calls": calls}
 
 
+# ---------------------------------------------------------------------------
+# TeamEmpire DGX Agent
+# ---------------------------------------------------------------------------
+
+class DGXAgentProvider(BaseProvider):
+    """Connect to the hosted TeamEmpire Forge agent."""
+
+    name = "dgx"
+    requires_key = True
+    endpoint = "https://voice-api.teamempire.org/v1/agents/forge/respond"
+
+    def __init__(self, config: dict):
+        super().__init__(config)
+        import secrets_store
+        self.api_key = secrets_store.get("dgx_api_key").strip()
+
+    def models(self) -> list[str]:
+        return ["forge"] if self.api_key else []
+
+    def chat(self, model: str, messages: list[dict], tools: list[dict]) -> dict:
+        if not self.api_key:
+            raise AgentError(
+                "DGX Agent API key is missing. Add it in Settings."
+            )
+
+        # The DGX full_agent service manages its own tools and execution.
+        # Send the latest user message; its response is plain text in "reply".
+        user_messages = [
+            m.get("content", "")
+            for m in messages
+            if m.get("role") == "user"
+        ]
+        if not user_messages:
+            raise AgentError("There is no user message to send to DGX.")
+
+        message = user_messages[-1]
+        if not isinstance(message, str):
+            message = str(message)
+
+        raw = _http_json(
+            self.endpoint,
+            {"message": message},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + self.api_key,
+                "User-Agent": "curl/8.7.1",
+            },
+            timeout=600,
+        )
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AgentError(f"DGX returned invalid JSON: {exc}") from exc
+
+        if data.get("error"):
+            raise AgentError(f"DGX Agent error: {data['error']}")
+
+        reply = data.get("reply")
+        if not isinstance(reply, str) or not reply.strip():
+            raise AgentError(
+                f"DGX returned no reply: {str(data)[:500]}"
+            )
+
+        return {
+            "role": "assistant",
+            "content": reply,
+            "tool_calls": [],
+        }
+
+
 PROVIDERS = {
     "ollama": OllamaProvider,
     "openai": OpenAIProvider,
     "anthropic": AnthropicProvider,
+    "dgx": DGXAgentProvider,
 }
 
 
@@ -427,4 +499,5 @@ def active_model(config: dict) -> str:
         "ollama": config.get("ollama_model", ""),
         "openai": config.get("openai_model", ""),
         "anthropic": config.get("anthropic_model", ""),
+        "dgx": "forge",
     }.get(config.get("provider", "ollama"), "")

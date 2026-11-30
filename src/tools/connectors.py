@@ -115,7 +115,7 @@ class ConnectorTools:
             p = subprocess.run(cmd, cwd=str(cwd or self.root), capture_output=True, text=True, errors="replace",
                                timeout=timeout, env=env)
         except FileNotFoundError:
-            return 127, "git is not installed or not on PATH. Install Git for Windows: https://git-scm.com"
+            return 127, "Git is not installed or not on PATH. Install Git from https://git-scm.com and ensure it is available on PATH."
         except subprocess.TimeoutExpired:
             return 124, f"git {' '.join(args[:2])} timed out after {timeout}s (network or credential prompt?)"
         out = ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()

@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -606,7 +607,7 @@ FONT = "Segoe UI"
 MONO = "Cascadia Mono" if os.name == "nt" else "Consolas"
 COLUMN_MAX = 760  # centered reading column width, like Claude
 
-PROVIDER_LABELS = {"ollama": "Local (Ollama)", "openai": "OpenAI-compatible", "anthropic": "Anthropic (Claude)"}
+PROVIDER_LABELS = {"ollama": "Local (Ollama)", "openai": "OpenAI-compatible", "anthropic": "Anthropic (Claude)", "dgx": "DGX Agent (TeamEmpire)"}
 PROVIDER_FROM_LABEL = {v: k for k, v in PROVIDER_LABELS.items()}
 TOOL_ICON = {
     "list_files": "📁", "read_file": "📄", "search_files": "🔎", "find_folder": "📁",
@@ -651,6 +652,10 @@ class App:
         _p = self.config.get("provider", "ollama")
         if _p in ("openai", "anthropic") and not (self.config.get(f"{_p}_api_key", "") or "").strip():
             self.config["provider"] = "ollama"
+        elif _p == "dgx":
+            import secrets_store
+            if not secrets_store.get("dgx_api_key").strip():
+                self.config["provider"] = "ollama"
         self.active_workspace = None
         self._attachments = []  # pending image/doc attachments for the next message
         self.events = queue.Queue()
@@ -1529,9 +1534,12 @@ class App:
         elif p == "openai":
             self.model_combo.configure(values=app_config.OPENAI_MODEL_SUGGESTIONS)
             self.model_var.set(self.config.get("openai_model", ""))
-        else:
+        elif p == "anthropic":
             self.model_combo.configure(values=app_config.ANTHROPIC_MODEL_SUGGESTIONS)
             self.model_var.set(self.config.get("anthropic_model", ""))
+        else:
+            self.model_combo.configure(values=["forge"])
+            self.model_var.set("forge")
 
     def _on_provider_change(self, _e=None):
         self.config["provider"] = self._current_provider()
@@ -1540,8 +1548,13 @@ class App:
 
     def _store_model_choice(self):
         p = self._current_provider()
-        key = {"ollama": "ollama_model", "openai": "openai_model", "anthropic": "anthropic_model"}[p]
-        self.config[key] = self.model_var.get().strip()
+        key = {
+            "ollama": "ollama_model",
+            "openai": "openai_model",
+            "anthropic": "anthropic_model",
+        }.get(p)
+        if key:
+            self.config[key] = self.model_var.get().strip()
         self.config["provider"] = p
         self.config["workspace"] = self.workspace_var.get().strip()
 
@@ -1563,9 +1576,24 @@ class App:
             raise AgentError(f"Cannot connect to Ollama at {base_url}. Automatic startup is only for local Ollama.")
         executable = shutil.which("ollama")
         if not executable:
-            lad = Path(os.environ.get("LOCALAPPDATA", ""))
-            for cand in (Path(r"E:\Ollama\ollama.exe"), lad / "Programs" / "Ollama" / "ollama.exe",
-                         Path("C:/Program Files/Ollama/ollama.exe")):
+            if sys.platform == "darwin":
+                candidates = (
+                    Path("/opt/homebrew/bin/ollama"),
+                    Path("/usr/local/bin/ollama"),
+                    Path("/Applications/Ollama.app/Contents/Resources/ollama"),
+                    Path.home() / "Applications/Ollama.app/Contents/Resources/ollama",
+                )
+            elif os.name == "nt":
+                lad = Path(os.environ.get("LOCALAPPDATA", ""))
+                candidates = (
+                    Path("E:/Ollama/ollama.exe"),
+                    lad / "Programs" / "Ollama" / "ollama.exe",
+                    Path("C:/Program Files/Ollama/ollama.exe"),
+                )
+            else:
+                candidates = ()
+
+            for cand in candidates:
                 if cand.is_file():
                     executable = str(cand)
                     break
@@ -1632,6 +1660,7 @@ class App:
             "ollama": [("Ollama URL", "ollama_url")],
             "openai": [("Base URL", "openai_base_url"), ("API key", "openai_api_key"), ("Model", "openai_model")],
             "anthropic": [("Base URL", "anthropic_base_url"), ("API key", "anthropic_api_key"), ("Model", "anthropic_model")],
+            "dgx": [("DGX Agent API key", "dgx_api_key")],
         }
         dyn_frame = ttk.Frame(frm, style="Bar.TFrame")
         dyn_frame.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -1644,9 +1673,32 @@ class App:
             p = PROVIDER_FROM_LABEL[prov_var.get()]
             for r, (label, key) in enumerate(fields[p]):
                 ttk.Label(dyn_frame, text=label, style="Bar.TLabel").grid(row=r, column=0, sticky="w", **pad)
-                v = tk.StringVar(value=self.config.get(key, ""))
+                if key == "dgx_api_key":
+                    import secrets_store
+                    initial_value = secrets_store.get(key)
+                else:
+                    initial_value = self.config.get(key, "")
+                v = tk.StringVar(value=initial_value)
                 show = "•" if "key" in key else ""
-                ttk.Entry(dyn_frame, textvariable=v, width=36, show=show).grid(row=r, column=1, sticky="ew", **pad)
+                entry = ttk.Entry(dyn_frame, textvariable=v, width=36, show=show)
+                entry.grid(row=r, column=1, sticky="ew", **pad)
+
+                # Explicit macOS clipboard support (Command+V).
+                def paste_entry(event):
+                    widget = event.widget
+                    try:
+                        pasted = widget.clipboard_get()
+                        if widget.selection_present():
+                            widget.delete("sel.first", "sel.last")
+                        widget.insert("insert", pasted)
+                    except tk.TclError:
+                        pass
+                    return "break"
+
+                if sys.platform == "darwin":
+                    entry.bind("<Command-v>", paste_entry, add="+")
+                    entry.bind("<Command-V>", paste_entry, add="+")
+
                 dyn_vars[key] = v
             dyn_frame.columnconfigure(1, weight=1)
         prov_combo.bind("<<ComboboxSelected>>", lambda e: rebuild_dyn())
@@ -1678,7 +1730,13 @@ class App:
         def save():
             self.config["provider"] = PROVIDER_FROM_LABEL[prov_var.get()]
             for key, v in dyn_vars.items():
-                self.config[key] = v.get().strip()
+                if key == "dgx_api_key":
+                    import secrets_store
+                    value = v.get().strip()
+                    if value:
+                        secrets_store.set(key, value)
+                else:
+                    self.config[key] = v.get().strip()
             self.config["assistant_name"] = name_var.get().strip()
             self.app_name = name_var.get().strip() or APP_NAME
             try:
@@ -2052,6 +2110,8 @@ class App:
         try:
             if os.name == "nt":
                 os.startfile(str(path))  # noqa: S606
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
             else:
                 subprocess.Popen(["xdg-open", str(path)])
         except OSError as exc:
