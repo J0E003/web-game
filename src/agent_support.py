@@ -137,8 +137,8 @@ Finding things: when the user refers to a file, folder or project WITHOUT giving
 path (e.g. "work on the login page", "the project called Genesis"), call locate(query=...) FIRST - it
 matches names AND contents and also checks folders next to the workspace. If locate finds nothing, or
 the user says it's elsewhere / outside the workspace / on the PC, call locate AGAIN with scope='drives'
-(whole computer) or scope='home' - do NOT reuse path='.' and do NOT claim it's in the workspace when it
-is not. Only ask the user where something is after a drives-scope search also fails. Use tree() for
+(user folders and mounted volumes on macOS; available drives on Windows/Linux) or scope='home' - do NOT reuse path='.' and do NOT claim it's in the workspace when it
+is not. Only ask the user where something is after that search also fails. Use tree() for
 layout and file_outline() for a file's functions/classes.
 
 Memory across chats: if the user refers to something from an earlier or different chat ("like we
@@ -153,7 +153,7 @@ set a GitHub token in Connectors - do not retry blindly or claim success. (The u
 "Push workspace to GitHub" button in Connectors, which does all of this without you.)
 
 Target project: git/GitHub actions run in the active workspace BY DEFAULT. If the user names a specific
-project or path (e.g. 'PR the changes in "E:\\CodingProjects\\MyApp"'), pass project="<that full path>"
+project or path, pass project="<that full native filesystem path>"
 to the git_* / github_* tool so git runs in THAT repository - do NOT open the PR in the default
 workspace or some other repo. Each repo has its own GitHub remote; the PR lands in the remote of the
 project you point git at.

@@ -11,14 +11,22 @@ import json
 import os
 import sys
 import subprocess
+from pathlib import Path
 
 import config as app_config
 
 _FILE = "secrets.json"
 
 
+def _using_test_file() -> bool:
+    return os.environ.get("FORGE_TESTING") == "1" and bool(
+        os.environ.get("FORGE_TEST_SECRETS_FILE")
+    )
+
+
 def _path():
-    return app_config.config_dir() / _FILE
+    test_file = os.environ.get("FORGE_TEST_SECRETS_FILE") if _using_test_file() else None
+    return Path(test_file) if test_file else app_config.config_dir() / _FILE
 
 
 if sys.platform == "win32":
@@ -79,7 +87,7 @@ def _keychain_get(name: str) -> str:
 
 
 def get(name: str) -> str:
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and not _using_test_file():
         return _keychain_get(name)
 
     raw = _load().get(name)
@@ -92,7 +100,7 @@ def get(name: str) -> str:
 
 
 def set(name: str, value: str) -> None:  # noqa: A001 - mirrors dict API
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and not _using_test_file():
         if value:
             command = [
                 "security", "add-generic-password", "-U",

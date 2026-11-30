@@ -65,9 +65,26 @@ def workspace_env(root: Path) -> dict:
     """os.environ with the workspace venv activated (if there is one)."""
     env = os.environ.copy()
     v = find_venv(root)
+    path_entries = []
     if v:
         env["VIRTUAL_ENV"] = str(v)
-        env["PATH"] = str(_bin_dir(v)) + os.pathsep + env.get("PATH", "")
+        path_entries.append(str(_bin_dir(v)))
         env.pop("PYTHONHOME", None)
+
+    if not getattr(sys, "frozen", False):
+        path_entries.append(str(Path(sys.executable).absolute().parent))
+
+    if sys.platform == "darwin":
+        path_entries.extend([
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+        ])
+
+    existing = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join(dict.fromkeys(
+        entry for entry in path_entries + existing.split(os.pathsep) if entry
+    ))
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env

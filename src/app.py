@@ -113,22 +113,51 @@ Rules:
 # --------------------------------------------------------------------------- #
 def recommend_workspace_drive(min_free_gb: float = 10.0):
     candidates = []
-    for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
-        drive = Path(f"{letter}:/")
-        if not drive.exists():
-            continue
+
+    if sys.platform == "win32":
+        for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = Path(f"{letter}:/")
+            if drive.exists():
+                candidates.append(drive)
+
+    elif sys.platform == "darwin":
+        volumes = Path("/Volumes")
+        if volumes.is_dir():
+            candidates.extend(
+                p for p in volumes.iterdir()
+                if p.is_dir() and os.path.ismount(p)
+            )
+
+    else:
+        for parent in (Path("/mnt"), Path("/media")):
+            if parent.is_dir():
+                candidates.extend(
+                    p for p in parent.iterdir()
+                    if p.is_dir() and os.path.ismount(p)
+                )
+
+    suitable = []
+    for path in candidates:
         try:
-            free_gb = shutil.disk_usage(drive).free / (1024 ** 3)
+            free_gb = shutil.disk_usage(path).free / (1024 ** 3)
             if free_gb >= min_free_gb:
-                candidates.append((letter, free_gb))
+                suitable.append((path, free_gb))
         except OSError:
             continue
-    if not candidates:
-        return None, (f"No accessible non-C: drive has at least {min_free_gb:.1f} GB free. "
-                      "Ask the user before choosing another location.")
-    letter, free_gb = max(candidates, key=lambda item: item[1])
-    return letter, (f"Recommended drive: {letter}:\\ ({free_gb:.2f} GB free). "
-                    "Obtain approval before creating a project directory.")
+
+    if suitable:
+        path, free_gb = max(suitable, key=lambda item: item[1])
+        return path, (
+            f"Recommended storage location: {path} ({free_gb:.2f} GB free). "
+            "Obtain approval before creating a project directory."
+        )
+
+    fallback = Path.home() / "AI-Agent-Workspace"
+    return fallback, (
+        f"No mounted external volume with at least {min_free_gb:.1f} GB free. "
+        f"Recommended fallback: {fallback}. "
+        "Obtain approval before creating a project directory."
+    )
 
 
 class AgentWorker(threading.Thread):
@@ -267,12 +296,8 @@ class AgentWorker(threading.Thread):
             self.emit({"type": "error", "text": f"The selected workspace is not a valid directory: {self.workspace}"})
             return None
 
-        drive_letter, recommendation = recommend_workspace_drive()
+        workspace_base, recommendation = recommend_workspace_drive()
         self.emit({"type": "log", "text": recommendation})
-        if drive_letter is None:
-            self.emit({"type": "final", "text": "I couldn't find a suitable non-C: drive. "
-                       "Please select a workspace or choose another destination."})
-            return None
 
         task_lower = self.task.casefold()
         creation_patterns = (
@@ -289,9 +314,9 @@ class AgentWorker(threading.Thread):
         match = re.search(r"\bproject\s+named\s+([A-Za-z0-9_-]+)", self.task, re.IGNORECASE) \
             or re.search(r"\bproject\s+([A-Za-z0-9_-]+)", self.task, re.IGNORECASE)
         name = match.group(1) if match else "NewProject"
-        project_path = Path(f"{drive_letter}:/CodingProjects") / name
+        project_path = workspace_base / "CodingProjects" / name
         if not self.approval("create_workspace", "Approve creation of a new project directory?\n\n"
-                             f"Location: {project_path}\n\nThis will create a directory on the selected drive."):
+                             f"Location: {project_path}\n\nThis will create a directory at the selected location."):
             self.emit({"type": "final", "text": "Workspace creation was cancelled because approval was denied."})
             return None
         try:
@@ -313,7 +338,7 @@ class AgentWorker(threading.Thread):
         task = self.task.strip()
         if not re.search(r"\b(open|launch|run|preview|show)\b", task, re.IGNORECASE):
             return False
-        match = re.search(r"[A-Za-z]:\\[^\r\n\"<>|?*]*?\.(?:html?)", task, re.IGNORECASE)
+        match = re.search(r'(?:[A-Za-z]:\\|/)[^\r\n"<>|?*]*?\.html?', task, re.IGNORECASE)
         if not match:
             return False
         raw_path = match.group(0).strip().rstrip(".,;!?\"'")

@@ -111,7 +111,7 @@ class WorkspaceTools:
     # ----- read tools ------------------------------------------------------
     IGNORED = {".git", ".venv", ".build-venv", "venv", "env", "node_modules",
                "__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-    _STOPWORDS = {"the", "a", "an", "my", "file", "folder", "that", "this", "for", "to", "in",
+    _STOPWORDS = {"the", "a", "an", "my", "file", "folder", "project", "that", "this", "for", "to", "in",
                   "of", "and", "with", "please", "find", "where", "is", "it", "on", "about",
                   "locate", "open", "named", "called", "search", "look", "me", "some"}
     _TEXT_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".scss", ".md",
@@ -198,7 +198,8 @@ class WorkspaceTools:
             volumes = Path("/Volumes")
             if volumes.is_dir():
                 drives.extend(sorted(
-                    (p for p in volumes.iterdir() if p.is_dir()),
+                    (p for p in volumes.iterdir()
+                     if p.is_dir() and os.path.ismount(p)),
                     key=lambda p: p.name.casefold(),
                 ))
 
@@ -252,17 +253,36 @@ class WorkspaceTools:
             return [Path.home()], "home"
         if s in ("drives", "everywhere", "all", "system", "computer"):
             if sys.platform == "darwin":
-                roots = [Path("/")]
+                roots = [Path("/Users")]
+                volumes = Path("/Volumes")
+                if volumes.is_dir():
+                    roots.extend(
+                        p for p in volumes.iterdir()
+                        if p.is_dir() and os.path.ismount(p)
+                    )
+            elif sys.platform == "win32":
+                roots = [
+                    Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    if Path(f"{c}:/").exists()
+                ]
             else:
-                roots = [Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if Path(f"{c}:/").exists()]
+                roots = [Path.home()]
+                for parent in (Path("/mnt"), Path("/media")):
+                    if parent.is_dir():
+                        roots.extend(
+                            p for p in parent.iterdir()
+                            if p.is_dir() and os.path.ismount(p)
+                        )
             return (roots or [self.root]), "drives"
         return [self.resolve_read_path(scope)], "path"
 
-    def locate(self, query: str, scope: str = "workspace", max_results: int = 12) -> str:
+    def locate(self, query: str, scope: str = "workspace", max_results: int = 12, path: str | None = None) -> str:
         """Find a file/folder from a vague description - matches BOTH names and file
         contents, ranks the hits, and (with approval) searches beyond the workspace.
         scope: 'workspace' (default), 'home', 'drives'/'everywhere', or a specific path."""
         import time
+        if path is not None:
+            scope = path
         q = (query or "").strip()
         if not q:
             return "Give a description or keywords to locate (e.g. 'the invoice parser')."
@@ -330,7 +350,10 @@ class WorkspaceTools:
                 if stop:
                     break
         if not results:
-            return f"Nothing matched {q!r} in scope '{scope}' (scanned {scanned} files)."
+            message = f"Nothing matched {q!r} in scope '{scope}' (scanned {scanned} files)."
+            if kind == "workspace":
+                message += " Try scope='drives' to search user folders and mounted volumes."
+            return message
         n = max(1, min(int(max_results or 12), 30))
         top = sorted(results.items(), key=lambda kv: kv[1][0], reverse=True)[:n]
         note = " — hit the time/size limit; narrow the scope" if stop and len(results) < 3 else ""
@@ -982,7 +1005,7 @@ SCHEMAS = [
         "description": "Run the project's test command (auto-detected if omitted). Requires approval.",
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": []}}},
     {"type": "function", "function": {"name": "locate",
-        "description": "Find a file or folder from a VAGUE description when you don't know its exact name or path. Matches BOTH file names AND file contents, ranks the results, and returns the best paths with a snippet. Use this FIRST when the user refers to something without naming the exact file (e.g. 'work on the login page', 'the config for the parser'). scope: 'workspace' (default), 'home', 'drives'/'everywhere' (whole computer - needs approval), or a specific folder path.",
+        "description": "Find a file or folder from a VAGUE description when you don't know its exact name or path. Matches BOTH file names AND file contents, ranks the results, and returns the best paths with a snippet. Use this FIRST when the user refers to something without naming the exact file (e.g. 'work on the login page', 'the config for the parser'). scope: 'workspace' (default), 'home', 'drives'/'everywhere' (user folders and mounted volumes on macOS; available drives on Windows/Linux - needs approval), or a specific folder path.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "scope": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
     {"type": "function", "function": {"name": "tree",
         "description": "Show a directory tree (names only) to understand a project's layout fast. depth defaults to 2.",
