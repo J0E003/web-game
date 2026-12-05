@@ -121,7 +121,7 @@ class OllamaProvider(BaseProvider):
         # a slow GPU can take minutes to write a large file, which used to time out.
         req = Request(self.base_url + "/api/chat", data=json.dumps(payload).encode("utf-8"),
                       headers={"Content-Type": "application/json"})
-        text_parts, tool_calls, saw_any, n_chars, checked_at = [], [], False, 0, 0
+        text_parts, tool_call_parts, saw_any, n_chars, checked_at = [], {}, False, 0, 0
         try:
             with urlopen(req, timeout=600) as response:
                 for raw_line in response:
@@ -139,14 +139,36 @@ class OllamaProvider(BaseProvider):
                     piece = msg.get("content") or ""
                     text_parts.append(piece)
                     n_chars += len(piece)
-                    tool_calls.extend(msg.get("tool_calls") or [])  # may arrive across chunks
+                    for position, tc in enumerate(msg.get("tool_calls") or []):
+                        index = tc.get("index", position)
+                        part = tool_call_parts.setdefault(index, {
+                            "id": "",
+                            "name": "",
+                            "arguments": None,
+                            "argument_fragments": [],
+                        })
+                        if tc.get("id"):
+                            part["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            part["name"] = fn["name"]
+                        args = fn.get("arguments")
+                        if isinstance(args, str):
+                            part["argument_fragments"].append(args)
+                        elif isinstance(args, dict):
+                            if part["arguments"] is None:
+                                part["arguments"] = {}
+                            if not isinstance(part["arguments"], dict):
+                                raise AgentError("Ollama mixed string and object tool arguments.")
+                            part["arguments"].update(args)
+
                     if self.on_progress:
                         self.on_progress(n_chars)
                     # Abort symbol-soup early instead of generating thousands of junk tokens.
                     if n_chars >= 160 and n_chars - checked_at >= 160:
                         checked_at = n_chars
                         from agent_support import looks_garbled
-                        if not tool_calls and looks_garbled("".join(text_parts)):
+                        if not tool_call_parts and looks_garbled("".join(text_parts)):
                             break
                     if chunk.get("done"):
                         break
@@ -155,9 +177,61 @@ class OllamaProvider(BaseProvider):
             raise AgentError(f"HTTP {e.code} from Ollama: {detail}") from e
         except (URLError, TimeoutError, OSError) as e:
             raise AgentError(f"Request to Ollama failed: {e}. Is Ollama running (ollama serve)?") from e
-        if not saw_any:
-            raise AgentError("Ollama returned an empty response.")
-        data = {"message": {"role": "assistant", "content": "".join(text_parts), "tool_calls": tool_calls}}
+        # Some Ollama/model combinations can finish a stream without returning
+        # message content. Retry that response once using non-streaming mode.
+        streamed_text = "".join(text_parts)
+        if not saw_any or (not streamed_text.strip() and not tool_call_parts):
+            self.on_progress and self.on_progress(0)
+            fallback_payload = dict(payload)
+            fallback_payload["stream"] = False
+            raw = _http_json(
+                self.base_url + "/api/chat",
+                fallback_payload,
+                headers={"Content-Type": "application/json"},
+                timeout=600,
+            )
+            try:
+                fallback_data = json.loads(raw) if raw else {}
+            except json.JSONDecodeError as exc:
+                raise AgentError("Ollama returned invalid JSON in non-streaming fallback.") from exc
+
+            if fallback_data.get("error"):
+                raise AgentError(f"Ollama error: {fallback_data['error']}")
+
+            fallback_message = fallback_data.get("message") or {}
+            return self._normalize(fallback_message)
+
+        tool_calls = []
+        for index in sorted(tool_call_parts):
+            part = tool_call_parts[index]
+            if part["argument_fragments"]:
+                raw_args = "".join(part["argument_fragments"])
+                try:
+                    args = json.loads(raw_args)
+                except json.JSONDecodeError as exc:
+                    raise AgentError(
+                        f"Ollama returned invalid JSON arguments for tool "
+                        f"{part['name'] or '(unknown)'}: {exc}"
+                    ) from exc
+            else:
+                args = part["arguments"]
+
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise AgentError(
+                    f"Ollama returned non-object arguments for tool "
+                    f"{part['name'] or '(unknown)'}."
+                )
+            if not part["name"]:
+                raise AgentError("Ollama returned a tool call without a function name.")
+
+            tool_calls.append({
+                "id": part["id"],
+                "function": {"name": part["name"], "arguments": args},
+            })
+
+        data = {"message": {"role": "assistant", "content": streamed_text, "tool_calls": tool_calls}}
         return self._normalize(data.get("message", {}))
 
     def reload(self, model: str) -> None:
@@ -191,8 +265,16 @@ class OllamaProvider(BaseProvider):
             if isinstance(args, str):
                 try:
                     args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
+                except json.JSONDecodeError as exc:
+                    raise AgentError(
+                        f"Invalid JSON arguments for tool {fn.get('name', '(unknown)')}: {exc}"
+                    ) from exc
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise AgentError(
+                    f"Arguments for tool {fn.get('name', '(unknown)')} must be a JSON object."
+                )
             calls.append({"id": tc.get("id", ""),
                           "function": {"name": fn.get("name", ""), "arguments": args}})
         return {"role": "assistant", "content": message.get("content", ""),

@@ -40,7 +40,7 @@ DEFAULTS: dict = {
     # 12k is enough and fits small GPUs (4 GB) far better than 32k, which caused
     # heavy CPU offload, slow replies and garbled output.
     "num_ctx": 12288,
-    "max_steps": 20,
+    "max_steps": 40,
 
     # Connectors (non-secret parts; tokens/passwords live encrypted in secrets.json)
     "github_user": "",

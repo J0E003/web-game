@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import itertools
 import os
 import queue
 import re
@@ -20,6 +21,7 @@ import config as app_config
 import agent_support as support
 from agent_support import Supervisor
 from providers import AgentError, build_provider, model_is_vision
+from task_manager import TaskCoordinator
 from tools import ToolRegistry, shutdown_all
 from tools.workspace import WorkspaceTools  # re-exported for tests and compatibility
 
@@ -108,6 +110,45 @@ Rules:
 """
 
 
+def _dependency_results_prompt(dependency_results):
+    """Format completed prerequisite results for a coordinator child agent."""
+    if not dependency_results:
+        return ""
+
+    sections = []
+    remaining = 8000
+
+    for item in dependency_results:
+        title = str(item.get("title") or item.get("id") or "Prerequisite")
+        task_id = str(item.get("id") or "")
+        result = str(item.get("result") or "")
+        section = (
+            f"Prerequisite: {title}\\n"
+            f"Task ID: {task_id}\\n"
+            f"Result:\\n{result}"
+        )
+        section = section[:remaining]
+        sections.append(section)
+        remaining -= len(section)
+        if remaining <= 0:
+            break
+
+    return (
+        "\\n\\nCompleted prerequisite task results "
+        "(authoritative context):\\n"
+        + "\\n\\n".join(sections)
+        + "\\n\\nUse these results directly. Reuse exact paths, names, "
+          "values, and findings. Do not treat task IDs as filesystem paths "
+          "or invent directories named after task IDs."
+    )
+
+
+def _tool_history_content(name, result):
+    """Keep useful file reads intact without increasing other tool-result context."""
+    limit = 8000 if name == "read_file" else 3500
+    return support.clip(result, limit)
+
+
 # --------------------------------------------------------------------------- #
 # Workspace recommendation helper
 # --------------------------------------------------------------------------- #
@@ -163,7 +204,9 @@ def recommend_workspace_drive(min_free_gb: float = 10.0):
 class AgentWorker(threading.Thread):
     def __init__(self, provider, model, task, workspace, emit, cancel_event,
                  is_authorized, history=None, max_steps=20, images=None, auto_approve=None,
-                 assistant_name="Forge"):
+                 assistant_name="Forge", resume_state=None,
+                 unlimited=False,
+                 include_history_in_tool_selection=True):
         super().__init__(daemon=True)
         self.assistant_name = assistant_name or "Forge"
         self.provider = provider
@@ -177,6 +220,9 @@ class AgentWorker(threading.Thread):
         self.max_steps = max_steps
         self.images = images or []
         self.auto_approve = auto_approve or (lambda: False)
+        self.resume_state = resume_state
+        self.unlimited = bool(unlimited)
+        self.include_history_in_tool_selection = bool(include_history_in_tool_selection)
 
     # Actions that ALWAYS ask, even when Auto-approve is on.
     _DANGER = re.compile(r"""(?ix)
@@ -392,6 +438,43 @@ class AgentWorker(threading.Thread):
                                      budget_tokens=budget if attempt == 0 else (budget or 24000) // 2,
                                      tools=tool_schemas)
             message = self.provider.chat(self.model, messages, tool_schemas)
+
+            # An empty assistant message is not a completed task.
+            if not message.get("tool_calls") and not (message.get("content") or "").strip():
+                self.emit({
+                    "type": "log",
+                    "text": f"Model returned an empty answer (attempt {attempt + 1}/3). Retrying.",
+                })
+                if attempt == 2:
+                    try:
+                        debug_path = app_config.config_dir() / "last_empty_request.json"
+                        debug_path.write_text(
+                            json.dumps({
+                                "model": self.model,
+                                "attempt": attempt + 1,
+                                "num_ctx": getattr(self.provider, "num_ctx", None),
+                                "messages": messages,
+                                "tools": tool_schemas,
+                            }, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                        self.emit({
+                            "type": "log",
+                            "text": f"Empty-response diagnostic saved to {debug_path}",
+                        })
+                    except (OSError, TypeError, ValueError) as exc:
+                        self.emit({
+                            "type": "log",
+                            "text": f"Could not save empty-response diagnostic: {exc}",
+                        })
+
+                    raise AgentError(
+                        f"{self.model} returned three empty responses. "
+                        "Diagnostic request saved if possible. "
+                        "Check Ollama's model logs and try again."
+                    )
+                continue
+
             if not message.get("tool_calls") and support.looks_garbled(message.get("content") or ""):
                 try:  # keep the exact request for debugging
                     (app_config.config_dir() / "last_garbled_request.json").write_text(
@@ -420,7 +503,7 @@ class AgentWorker(threading.Thread):
 
     def run(self):
         try:
-            if self._handle_explicit_html_open():
+            if self.resume_state is None and self._handle_explicit_html_open():
                 return
             workspace = self.prepare_workspace()
             if workspace is None:
@@ -433,38 +516,104 @@ class AgentWorker(threading.Thread):
             schema_by_name = {s["function"]["name"]: s["function"] for s in all_schemas}
             known_names = set(schema_by_name)
             recent = " ".join(m.get("content") or "" for m in self.history[-4:] if m.get("role") == "user")
-            tool_schemas = support.select_tools(all_schemas, self.task + " " + recent)
-            others = sorted(known_names - {s["function"]["name"] for s in tool_schemas})
-            hint = ("\nMore tools exist and can be called by exact name if needed: " + ", ".join(others)) if others else ""
-            messages = [{"role": "system", "content": support.build_system_prompt(self.workspace, hint, self.assistant_name)}]
-            messages.extend(self.history[-8:])  # last few turns only - keeps tokens down
-            task_text = self.task
-            images = self.images
-            if images and not model_is_vision(self.model):
-                images = []
-                task_text += ("\n\n[The user attached an image, but the current model cannot see images. "
-                              "Say so in one line and suggest a vision model (e.g. qwen2.5vl or llava), then "
-                              "continue the task with tools using the text you have.]")
-            user_msg = {"role": "user", "content": task_text}
-            if images:
-                user_msg["images"] = images
-            messages.append(user_msg)
+            selection_context = self.task
+            if self.include_history_in_tool_selection and recent:
+                selection_context += " " + recent
+
+            if self.resume_state is not None:
+                saved = self.resume_state
+                messages = json.loads(json.dumps(saved["messages"], ensure_ascii=False))
+                saved_names = saved.get("tool_names", [])
+                tool_schemas = [
+                    {"type": "function", "function": schema_by_name[name]}
+                    for name in saved_names if name in schema_by_name
+                ]
+                if not tool_schemas:
+                    tool_schemas = support.select_tools(all_schemas, selection_context)
+                completed_steps = int(saved.get("completed_steps", 0))
+                executed_tools = set(saved.get("executed_tools", []))
+                repeat_counts = {
+                    key: (int(value[0]), str(value[1]))
+                    for key, value in saved.get("repeat_counts", {}).items()
+                    if isinstance(value, (list, tuple)) and len(value) == 2
+                }
+                nudges = int(saved.get("nudges", 0))
+                reviews = int(saved.get("reviews", 0))
+                self.emit({"type": "log", "text": f"Resuming saved task at agent step {completed_steps + 1}."})
+            else:
+                tool_schemas = support.select_tools(all_schemas, selection_context)
+                others = sorted(known_names - {s["function"]["name"] for s in tool_schemas})
+                hint = ("\\nMore tools exist and can be called by exact name if needed: " + ", ".join(others)) if others else ""
+                messages = [{"role": "system", "content": support.build_system_prompt(self.workspace, hint, self.assistant_name)}]
+                messages.extend(self.history[-8:])
+                task_text = self.task
+                images = self.images
+                if images and not model_is_vision(self.model):
+                    images = []
+                    task_text += ("\\n\\n[The user attached an image, but the current model cannot see images. "
+                                  "Say so in one line and suggest a vision model (e.g. qwen2.5vl or llava), then "
+                                  "continue the task with tools using the text you have.]")
+                user_msg = {"role": "user", "content": task_text}
+                if images:
+                    user_msg["images"] = images
+                messages.append(user_msg)
+                completed_steps = 0
+                executed_tools = set()
+                repeat_counts = {}
+                nudges = reviews = 0
+
             self.emit({"type": "log", "text": f"Using {len(tool_schemas)} of {len(all_schemas)} tools for this task."})
 
             supervisor = Supervisor(self.workspace, registry.web.check_url, self._server_status)
-            executed_tools = set()
-            repeat_counts = {}
-            nudges = reviews = 0
             MAX_NUDGES, MAX_REVIEWS = 3, 2
-            for step in range(self.max_steps):
+            batch_end = completed_steps + self.max_steps
+            step_range = (
+                itertools.count(completed_steps)
+                if self.unlimited
+                else range(completed_steps, batch_end)
+            )
+
+            def save_checkpoint(completed):
+                state = {
+                    "messages": messages,
+                    "tool_names": [item["function"]["name"] for item in tool_schemas],
+                    "executed_tools": sorted(executed_tools),
+                    "repeat_counts": repeat_counts,
+                    "nudges": nudges,
+                    "reviews": reviews,
+                    "completed_steps": completed,
+                }
+                state = json.loads(json.dumps(state, ensure_ascii=False, default=str))
+                self.emit({
+                    "type": "checkpoint",
+                    "state": state,
+                    "task": self.task,
+                    "workspace": str(self.workspace),
+                    "model": self.model,
+                })
+            save_checkpoint(completed_steps)
+            for step in step_range:
                 if self.cancel_event.is_set():
-                    self.emit({"type": "final", "text": "Task cancelled."})
+                    self.emit({
+                        "type": "final",
+                        "text": "Task cancelled. The last completed step is saved; type continue to resume.",
+                        "resumable": True,
+                    })
                     return
-                self.emit({"type": "log", "text": f"Agent step {step + 1}/{self.max_steps}"})
+                step_label = (f"Agent step {step + 1}" if self.unlimited
+                              else f"Agent step {step + 1}/{batch_end}")
+                self.emit({"type": "log", "text": step_label})
                 try:
                     message = self._chat(messages, tool_schemas)
                 except AgentError as exc:
                     self.emit({"type": "error", "text": str(exc)})
+                    return
+                if self.cancel_event.is_set():
+                    self.emit({
+                        "type": "final",
+                        "text": "Task cancelled. The last completed step is saved; type continue to resume.",
+                        "resumable": True,
+                    })
                     return
                 calls = message.get("tool_calls") or []
                 content = message.get("content") or ""
@@ -493,6 +642,7 @@ class AgentWorker(threading.Thread):
                             "come from calling tools. Look at the last REAL error above, fix the cause (edit the "
                             "file, install the package), then call the tools again, e.g. "
                             '{"name": "edit_file", "arguments": {"path": "...", "old_string": "...", "new_string": "..."}}'})
+                        save_checkpoint(step + 1)
                         continue
                     if nudges < MAX_NUDGES and (truncated_call or support.looks_refusal(final_text)
                                                 or support.looks_unexecuted(final_text, executed_tools)):
@@ -516,7 +666,11 @@ class AgentWorker(threading.Thread):
                                    'or {"name": "run_command", "arguments": {"command": "..."}}. '
                                    "Then verify the result with a tool.")
                         messages.append({"role": "user", "content": fix + f"\n(Original task: {self.task[:300]})"})
+                        save_checkpoint(step + 1)
                         continue
+                    if not final_text.strip():
+                        self.emit({"type": "error", "text": "The model returned an empty response. Retrying this subtask may help."})
+                        return
                     # Supervisor gate: verify the real outcome before accepting "done".
                     ok, passed, problems = supervisor.review(self.task, final_text, executed_tools)
                     if not ok and reviews < MAX_REVIEWS and not self.cancel_event.is_set():
@@ -526,12 +680,31 @@ class AgentWorker(threading.Thread):
                             "SUPERVISOR CHECK FAILED:\n- " + "\n- ".join(problems) +
                             "\nFix these with tool calls and verify again. Do not reply with text only."
                             f"\n(Original task: {self.task[:300]})"})
+                        save_checkpoint(step + 1)
                         continue
+                    if self.cancel_event.is_set():
+                        self.emit({
+                            "type": "final",
+                            "text": "Task cancelled. The last completed step is saved; type continue to resume.",
+                            "resumable": True,
+                        })
+                        return
+                    if not ok:
+                        details = "\n- ".join(str(problem) for problem in problems)
+                        self.emit({
+                            "type": "error",
+                            "text": (
+                                f"Supervisor could not verify task completion after "
+                                f"{reviews} correction attempts."
+                                + (f"\n- {details}" if details else "")
+                            ),
+                        })
+                        return
                     if self._browser_fallback(registry):
                         return
                     report = ""
                     if passed or problems:
-                        report = "\n\n**Supervisor check:** " + ("✅ all verified" if ok else "⚠️ not fully working")
+                        report = "\n\n**Supervisor check:** " + ("✅ Supervisor checks passed" if ok else "⚠️ not fully working")
                         report += f"\n_{supervisor.grade(passed, problems)}_"
                         report += "".join(f"\n- ✅ {p}" for p in passed[:8])
                         report += "".join(f"\n- ❌ {p}" for p in problems[:8])
@@ -543,36 +716,70 @@ class AgentWorker(threading.Thread):
                     self.emit({"type": "assistant_text", "text": pre_text})
 
                 for call in calls:
-                    if self.cancel_event.is_set():
-                        break
+                    cancelled_before_execution = self.cancel_event.is_set()
                     fn = call.get("function", {})
                     name = fn.get("name", "")
                     args, err = support.normalize_args(name, fn.get("arguments", {}), schema_by_name.get(name))
                     fn["arguments"] = args
                     self.emit({"type": "tool_start", "name": name, "args": args})
-                    if name not in known_names:
+                    if cancelled_before_execution or self.cancel_event.is_set():
+                        result = "Cancelled before execution because the user cancelled the task."
+                    elif name not in known_names:
                         result = (f"ERROR: unknown tool '{name}'. Available: "
                                   + ", ".join(s["function"]["name"] for s in tool_schemas))
                     elif err:
                         result = err
                     else:
-                        executed_tools.add(name)
-                        if name not in {s["function"]["name"] for s in tool_schemas}:
-                            tool_schemas.append({"type": "function", "function": schema_by_name[name]})
-                        result = registry.call(name, args)
+                        if self.cancel_event.is_set():
+                            result = "Cancelled before execution because the user cancelled the task."
+                        else:
+                            executed_tools.add(name)
+                            if name not in {s["function"]["name"] for s in tool_schemas}:
+                                tool_schemas.append({"type": "function", "function": schema_by_name[name]})
+                            result = registry.call(name, args)
                     supervisor.observe(name, args, result)
                     sig = name + json.dumps(args, sort_keys=True, default=str)
                     seen = repeat_counts.get(sig, (0, ""))
                     repeat_counts[sig] = (seen[0] + 1, result[:300])
-                    if seen[0] >= 1 and seen[1] == result[:300] and name not in ("read_file", "list_files"):
+                    if seen[0] >= 1 and seen[1] == result[:300]:
                         result += (f"\n\nNOTE FROM SUPERVISOR: you already made this exact call {seen[0]} time(s) "
                                    "with the same result. Repeating it will not help. Read the error, find the "
                                    "cause (e.g. server_logs / read_file), and change something before retrying.")
                     messages.append({"role": "tool", "tool_name": name, "tool_call_id": call.get("id", ""),
-                                     "content": support.clip(result, 3500)})
+                                     "content": _tool_history_content(name, result)})
                     self.emit({"type": "tool_result", "name": name, "text": result[:20000]})
-            self.emit({"type": "final", "text": f"Stopped after {self.max_steps} agent steps. "
-                       "Say 'continue' to keep going."})
+                # Every requested tool call now has a matching result, including
+                # calls skipped because cancellation was requested.
+                save_checkpoint(step + 1)
+                if self.cancel_event.is_set():
+                    self.emit({
+                        "type": "final",
+                        "text": "Task cancelled. Completed tool results are saved; type continue to resume.",
+                        "resumable": True,
+                    })
+                    return
+            checkpoint = {
+                "messages": messages,
+                "tool_names": [item["function"]["name"] for item in tool_schemas],
+                "executed_tools": sorted(executed_tools),
+                "repeat_counts": repeat_counts,
+                "nudges": nudges,
+                "reviews": reviews,
+                "completed_steps": batch_end,
+            }
+            checkpoint = json.loads(json.dumps(checkpoint, ensure_ascii=False, default=str))
+            self.emit({
+                "type": "checkpoint",
+                "state": checkpoint,
+                "task": self.task,
+                "workspace": str(self.workspace),
+                "model": self.model,
+            })
+            self.emit({
+                "type": "final",
+                "text": f"Paused after {batch_end} agent steps. Type continue to resume this task.",
+                "resumable": True,
+            })
         except Exception as exc:  # noqa: BLE001
             self.emit({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
 
@@ -1128,9 +1335,14 @@ class App:
         return []
 
     def _save_conversations(self):
+        path = conversations_path()
+        temp_path = path.with_name(path.name + ".tmp")
         try:
-            conversations_path().write_text(json.dumps(self.conversations[:60], ensure_ascii=False, indent=1),
-                                            encoding="utf-8")
+            temp_path.write_text(
+                json.dumps(self.conversations[:60], ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            os.replace(temp_path, path)
         except OSError:
             pass
 
@@ -2250,6 +2462,60 @@ class App:
         model = self.model_var.get().strip()
         workspace_text = self.workspace_var.get().strip()
         workspace = Path(workspace_text).expanduser() if workspace_text else self.active_workspace
+        conv = self._conv()
+
+        resume_requested = task.casefold() in {"continue", "resume", "keep going", "go on"}
+        resume_state = None
+        is_resume = False
+
+        task_run_state = None
+        is_task_resume = False
+        if resume_requested:
+            saved_task_run = conv.get("task_run_state")
+            if isinstance(saved_task_run, dict):
+                task_run_state = saved_task_run
+                saved_provider = conv.get("task_run_provider")
+                if saved_provider and saved_provider != self._current_provider():
+                    messagebox.showwarning(
+                        APP_NAME,
+                        "This task run used a different provider. Select the original provider before resuming."
+                    )
+                    return
+                task = conv.get("task_run_request") or saved_task_run.get("request", "")
+                if not task:
+                    messagebox.showwarning(APP_NAME, "The saved task run is incomplete and cannot be resumed.")
+                    return
+                model = conv.get("task_run_model") or saved_task_run.get("model") or model
+                self.model_var.set(model)
+                saved_workspace = conv.get("task_run_workspace", "")
+                workspace = Path(saved_workspace).expanduser() if saved_workspace else None
+                attachments = []
+                is_resume = True
+                is_task_resume = True
+            else:
+                resume_state = conv.get("resume_state")
+                if not isinstance(resume_state, dict):
+                    messagebox.showinfo(APP_NAME, "There is no paused task to resume in this conversation.")
+                    return
+                saved_provider = conv.get("resume_provider")
+                if saved_provider and saved_provider != self._current_provider():
+                    messagebox.showwarning(
+                        APP_NAME,
+                        "This paused task used a different provider. Select the original provider before resuming."
+                    )
+                    return
+                task = conv.get("resume_task", "")
+                if not task:
+                    messagebox.showwarning(APP_NAME, "The saved task is incomplete and cannot be resumed.")
+                    return
+                model = conv.get("resume_model") or model
+                self.model_var.set(model)
+                saved_workspace = conv.get("resume_workspace", "")
+                workspace = Path(saved_workspace).expanduser() if saved_workspace else None
+                attachments = []
+                is_resume = True
+
+
 
         if not task and not attachments:
             return
@@ -2262,56 +2528,66 @@ class App:
         provider = build_provider(self.config)
         if provider.requires_key and not getattr(provider, "api_key", ""):
             messagebox.showwarning(APP_NAME, f"{PROVIDER_LABELS[self._current_provider()]} needs an API key. "
-                                   "Add it in ⚙ Settings.")
+                                   "Add it in Settings.")
             return
         if workspace is not None and (not workspace.exists() or not workspace.is_dir()):
-            messagebox.showwarning(APP_NAME, "The selected workspace must be an existing folder, or leave it empty "
-                                   "for automatic workspace selection.")
+            messagebox.showwarning(APP_NAME, "The saved or selected workspace must be an existing folder.")
             return
 
-        # Build image inputs and read any attached documents into the prompt text.
         images = [{"data": a["data"], "media_type": a["media_type"]}
                   for a in attachments if a["kind"] == "image"]
         model_task = task
-        doc_atts = [a for a in attachments if a["kind"] == "doc"]
-        if doc_atts:
-            from tools.docs import DocTools
-            reader = DocTools(Path("."), lambda *a, **k: True, lambda *a, **k: None)
-            blocks = []
-            for a in doc_atts:
-                text = reader.read_document(a["path"])
-                blocks.append(f"\n\n[Attached document: {a['name']}]\n{text}")
-            model_task = task + "".join(blocks)
+        if not is_resume:
+            doc_atts = [a for a in attachments if a["kind"] == "doc"]
+            if doc_atts:
+                from tools.docs import DocTools
+                reader = DocTools(Path("."), lambda *a, **k: True, lambda *a, **k: None)
+                blocks = []
+                for a in doc_atts:
+                    text = reader.read_document(a["path"])
+                    blocks.append(f"\\n\\n[Attached document: {a['name']}]\\n{text}")
+                model_task = task + "".join(blocks)
+
         if images and not model_is_vision(model):
             messagebox.showinfo(APP_NAME,
-                f"Heads-up: the selected model '{model}' probably can't see images.\n\n"
+                f"Heads-up: the selected model '{model}' probably can't see images.\\n\\n"
                 "For image understanding, pick a vision model — e.g. llama3.2-vision or llava in "
                 "Ollama, or a Claude / GPT-4o model via the API providers. The image will still be "
                 "sent, but a text-only model will ignore it.")
 
-        conv = self._conv()
-        if conv["title"] == "New chat" or not conv["entries"]:
-            conv["title"] = (task[:34] + "…") if len(task) > 34 else task
-            self._refresh_conversation_list()
+        if not is_resume:
+            if conv["title"] == "New chat" or not conv["entries"]:
+                conv["title"] = (task[:34] + "…") if len(task) > 34 else task
+                self._refresh_conversation_list()
+            for key in ("resume_state", "resume_task", "resume_workspace", "resume_model", "resume_provider",
+                        "task_run_state", "task_run_request", "task_run_workspace",
+                        "task_run_model", "task_run_provider"):
+                conv.pop(key, None)
 
         self.cancel_event = threading.Event()
         self.prompt.delete("1.0", "end")
-        bubble_text = task
-        if attachments:
-            names = "   ".join((("🖼 " if a["kind"] == "image" else "📄 ") + a["name"]) for a in attachments)
-            bubble_text = (task + "\n" + names) if task else names
-        self._draw_message("you", bubble_text)
+        if not is_resume:
+            bubble_text = task
+            if attachments:
+                names = "   ".join((("🖼 " if a["kind"] == "image" else "📄 ") + a["name"]) for a in attachments)
+                bubble_text = (task + "\\n" + names) if task else names
+            self._draw_message("you", bubble_text)
+            conv.setdefault("history", []).append({"role": "user", "content": model_task})
+        else:
+            if is_task_resume:
+                self._draw_message("agent", "Resuming the saved task plan.")
+            else:
+                self._draw_message("agent", f"Resuming the paused task from agent step {resume_state.get('completed_steps', 0) + 1}.")
+
         self._attachments = []
         self._render_attachments()
         history = list(conv.get("history", []))
-        conv.setdefault("history", []).append({"role": "user", "content": model_task})
         self._set_running(True)
-        self.status_var.set(f"Working with {model} via {PROVIDER_LABELS[self._current_provider()]}…")
-        # reset the live details panel for this run
+        self.status_var.set(f"{'Resuming' if is_resume else 'Working'} with {model} via {PROVIDER_LABELS[self._current_provider()]}…")
         self._run_stats = {"files": set(), "tools": {}, "verified": False, "servers": set()}
-        self.rp_model.set(f"{model}\n{PROVIDER_LABELS[self._current_provider()]}")
+        self.rp_model.set(f"{model}\\n{PROVIDER_LABELS[self._current_provider()]}")
         self.rp_dir.set(str(workspace) if workspace is not None else "auto")
-        self.rp_action.set("Starting…")
+        self.rp_action.set("Resuming…" if is_resume else "Starting…")
         self.rp_file.set("—")
         self.rp_step.set("—")
         self.rp_servers.set("none")
@@ -2323,12 +2599,111 @@ class App:
         except (tk.TclError, AttributeError):
             pass
         authorized = self.security_var.get()
-        self.worker = AgentWorker(provider, model, model_task,
-                                  workspace.resolve() if workspace is not None else None,
-                                  self.events.put, self.cancel_event, lambda: authorized,
-                                  history=history, max_steps=int(self.config.get("max_steps", 20)),
-                                  images=images, auto_approve=lambda: self._auto_approve,
-                                  assistant_name=self.app_name)
+
+        if not is_resume or is_task_resume:
+            workspace_ref = {
+                "path": workspace.resolve() if workspace is not None else None
+            }
+
+            def task_runner(subtask, attempt, checkpoint, coordinator_emit):
+                child_outcome = {}
+
+                def capture_emit(event):
+                    event_type = event.get("type")
+                    if event_type == "checkpoint":
+                        child_outcome["checkpoint"] = event.get("state")
+                    elif event_type == "final":
+                        child_outcome["final"] = event
+                    elif event_type == "error":
+                        child_outcome["error"] = event.get("text", "Unknown error")
+                    coordinator_emit(event)
+
+                # Keep the latest workspace path shared with every later task.
+                result = run_subtask_with_capture(
+                    subtask, attempt, checkpoint, capture_emit, child_outcome
+                )
+                return result
+
+            def run_subtask_with_capture(subtask, attempt, checkpoint, emit, child_outcome):
+                previous_error = subtask.get("result", "") if attempt > 1 else ""
+                subtask_prompt = (
+                    "Original user request:\n"
+                    + model_task
+                    + "\n\nCurrent subtask: "
+                    + subtask["title"]
+                    + "\n"
+                    + subtask["description"]
+                    + "\n\nOnly perform this subtask. Do not redo unrelated tasks. "
+                    "Use the original request as context and work in the selected workspace."
+                )
+                subtask_prompt += _dependency_results_prompt(
+                    subtask.get("dependency_results", [])
+                )
+                if previous_error:
+                    subtask_prompt += (
+                        "\n\nPrevious attempt failed with this result. "
+                        "Diagnose and correct it before continuing:\n"
+                        + str(previous_error)[:4000]
+                    )
+
+                def child_emit(event):
+                    if event.get("type") == "workspace_ready":
+                        workspace_ref["path"] = Path(event["path"]).resolve()
+                    emit(event)
+
+                child = AgentWorker(
+                    provider, model, subtask_prompt,
+                    workspace_ref["path"],
+                    child_emit, self.cancel_event, lambda: authorized,
+                    history=history[:-1] if history else [],
+                    max_steps=int(self.config.get("max_steps", 20)),
+                    images=images,
+                    auto_approve=lambda: self._auto_approve,
+                    assistant_name=self.app_name,
+                    resume_state=checkpoint,
+                    unlimited=True,
+                    include_history_in_tool_selection=False,
+                )
+                child.run()
+
+                if child_outcome.get("final", {}).get("resumable"):
+                    return {
+                        "resumable": True,
+                        "checkpoint": child_outcome.get("checkpoint"),
+                        "result": child_outcome["final"].get("text", ""),
+                    }
+                if child_outcome.get("error"):
+                    return {"status": "error", "result": child_outcome["error"]}
+                if child_outcome.get("final"):
+                    return {
+                        "status": "completed",
+                        "result": child_outcome["final"].get("text", ""),
+                    }
+                return {
+                    "status": "error",
+                    "result": "The agent worker ended without a final result or reported error.",
+                }
+
+            coordinator = TaskCoordinator(
+                provider, model, model_task,
+                history=history,
+                emit=self.events.put,
+                cancel_event=self.cancel_event,
+                task_runner=task_runner,
+                resume_state=task_run_state if is_task_resume else None,
+            )
+            self.worker = threading.Thread(target=coordinator.run, daemon=True)
+            self.worker.start()
+            return
+
+        self.worker = AgentWorker(
+            provider, model, model_task,
+            workspace.resolve() if workspace is not None else None,
+            self.events.put, self.cancel_event, lambda: authorized,
+            history=history, max_steps=int(self.config.get("max_steps", 20)),
+            images=images, auto_approve=lambda: self._auto_approve,
+            assistant_name=self.app_name, resume_state=resume_state,
+        )
         self.worker.start()
 
     def cancel_task(self):
@@ -2437,9 +2812,79 @@ class App:
                         self._current_tool_card = None
                     else:
                         c = self._draw_tool_card(event.get("name", ""), {}, result=event.get("text", ""))
+                elif typ == "task_checkpoint":
+                    conv = self._conv()
+                    state = event.get("state", {})
+                    conv["task_run_state"] = state
+                    conv["task_run_request"] = state.get("request", "")
+                    conv["task_run_model"] = state.get("model", self.model_var.get())
+                    conv["task_run_workspace"] = str(self.active_workspace or "")
+                    conv["task_run_provider"] = self._current_provider()
+                    self._save_conversations()
+                elif typ == "task_plan":
+                    tasks = event.get("tasks", [])
+                    lines = ["**Forge task plan**"]
+                    for item in tasks:
+                        status = item.get("status", "pending")
+                        mark = "x" if status == "completed" else " "
+
+                        lines.append(f"- [{mark}] **{item.get('title', 'Task')}** — {item.get('description', '')}")
+                    if event.get("resumed"):
+                        lines.append("\nResuming saved progress.")
+                    self._draw_message("agent", "\n".join(lines))
+                elif typ == "task_attempt":
+                    item = event.get("task", {})
+                    self.status_var.set(
+                        f"Task {item.get('title', '')}: attempt "
+                        f"{event.get('attempt', 1)}/{event.get('max_attempts', 3)}"
+                    )
+                    self.rp_action.set(f"Task: {item.get('title', '')[:48]}")
+                elif typ == "task_retry":
+                    item = event.get("task", {})
+                    self._draw_message(
+                        "error",
+                        f"Retrying **{item.get('title', 'Task')}** "
+                        f"(attempt {event.get('attempt', 1)} failed).\n\n"
+                        f"{event.get('result', '')[:1200]}"
+                    )
+                elif typ == "task_failed":
+                    item = event.get("task", {})
+                    self._draw_message(
+                        "error",
+                        f"Task failed after {event.get('attempt', 3)} attempts: "
+                        f"**{item.get('title', 'Task')}**\n\n{event.get('result', '')[:1200]}"
+                    )
+                elif typ == "task_completed":
+                    item = event.get("task", {})
+                    self._draw_message(
+                        "agent",
+                        f"Completed: **{item.get('title', 'Task')}**\n\n"
+                        f"{item.get('result', '')[:1600]}"
+                    )
+                elif typ == "task_update":
+                    item = event.get("task", {})
+                    if item.get("status") == "blocked":
+                        self._draw_message(
+                            "error",
+                            f"Blocked: **{item.get('title', 'Task')}** — "
+                            f"{item.get('result', '')}"
+                        )
+                elif typ == "checkpoint":
+                    conv = self._conv()
+                    conv["resume_state"] = event["state"]
+                    conv["resume_task"] = event.get("task", "")
+                    conv["resume_workspace"] = event.get("workspace", "")
+                    conv["resume_model"] = event.get("model", "")
+                    conv["resume_provider"] = self._current_provider()
+                    self._save_conversations()
                 elif typ == "final":
                     self._draw_message("agent", event.get("text", ""))
                     self._conv().setdefault("history", []).append({"role": "assistant", "content": event.get("text", "")})
+                    if not event.get("resumable", False):
+                        for key in ("resume_state", "resume_task", "resume_workspace", "resume_model", "resume_provider",
+                                    "task_run_state", "task_run_request", "task_run_workspace",
+                                    "task_run_model", "task_run_provider"):
+                            self._conv().pop(key, None)
                     self._save_conversations()
                     self.status_var.set("Done.")
                     self.rp_action.set("Done ✓")

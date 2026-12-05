@@ -46,7 +46,7 @@ TOOL_GROUPS = [
       "git_branch", "git_remote", "github_list_repos", "github_create_repo", "github_use_repo",
       "github_open_pr", "github_pr_status", "github_merge_pr")),
     (r"\b(e-?mail|mail|inbox|gmail|outlook|smtp|imap)\b", ("send_email", "read_email")),
-    (r"\b(adb|android|phone|apk|gradle|ssh|scp|remote|raspberry|server at)\b",
+    (r"\b(adb|android|phone|apk|gradle|emulator|ssh|scp|remote|raspberry|server at)\b",
      ("tcp_check", "adb_devices", "adb_connect", "adb_pair", "adb_shell", "adb_install",
       "adb_launch", "adb_logcat", "android_build", "ssh_run", "scp_transfer")),
     (r"\b(scan|open ports?|port scan|nmap|pentest|recon|whois|dns|ssl|tls|cert|subdomain|hash|vuln\w*|banner|"
@@ -151,6 +151,19 @@ github_create_repo(name=...) (creates the repo AND links origin) -> git_push. Ne
 placeholder URL like <your-username>. If a tool says no token or access is denied, tell the user to
 set a GitHub token in Connectors - do not retry blindly or claim success. (The user can also click the
 "Push workspace to GitHub" button in Connectors, which does all of this without you.)
+
+GitHub-to-app workflow: When asked to build an app from GitHub, first call
+github_list_repos to identify the requested existing repository. Use its actual
+clone URL with git_clone; never guess a repository URL or create a new repository.
+After cloning, inspect the project using list_files/tree and read its build and
+configuration files. Identify the platform from actual project files before
+choosing a build process. For Android projects, look for settings.gradle,
+build.gradle, AndroidManifest.xml, or Gradle Kotlin equivalents. Then call
+android_build with cwd set to the actual Android project root. Check adb_devices,
+install the resulting APK with adb_install, launch it with adb_launch, and use
+adb_logcat to verify runtime behavior. If no Android project is found, do not
+attempt an Android build. Do not claim an app was built, installed, or launched
+unless the corresponding tool returned evidence of success.
 
 Target project: git/GitHub actions run in the active workspace BY DEFAULT. If the user names a specific
 project or path, pass project="<that full native filesystem path>"
@@ -490,6 +503,69 @@ def requested_ports(task: str) -> list[int]:
     return sorted({int(p) for p in re.findall(r"(?i)\bport\s*(?:number\s*)?:?\s*(\d{2,5})\b", task or "")})
 
 
+
+def _current_subtask_contract(task):
+    """Return only the current subtask, excluding unrelated request context."""
+    text = str(task or "")
+    marker = "\n\nCurrent subtask: "
+    if marker in text:
+        text = text.split(marker, 1)[1]
+        boundary = "\n\nOnly perform this subtask."
+        if boundary in text:
+            text = text.split(boundary, 1)[0]
+    return text
+
+
+def _output_contract_problems(task, final_text):
+    """Check only explicit, objectively verifiable response-format requirements."""
+    contract = _current_subtask_contract(task)
+    answer = str(final_text or "")
+    problems = []
+
+    bullet_match = re.search(
+        r"\bexactly\s+(\d+)\s+(?:concise\s+)?(?:bullet\s+points?|bullets?)\b",
+        contract,
+        re.IGNORECASE,
+    )
+    if bullet_match:
+        required = int(bullet_match.group(1))
+        if required <= 50:
+            in_fence = False
+            bullet_count = 0
+            for line in answer.splitlines():
+                if re.match(r"^\s*```", line):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence and re.match(r"^\s*[-*+]\s+\S", line):
+                    bullet_count += 1
+
+            if bullet_count != required:
+                problems.append(
+                    f"the task requires exactly {required} bullet points, "
+                    f"but the reply contains {bullet_count}"
+                )
+
+    heading_match = re.search(
+        r"\b(?:include|use|add)\s+(?:(?:the|a)\s+)?heading\s+"
+        r"(['\"`])([^'\"`]+?)\1",
+        contract,
+        re.IGNORECASE,
+    )
+    if heading_match:
+        required_heading = heading_match.group(2).strip()
+        heading_pattern = (
+            r"(?im)^\s{0,3}#{1,6}\s+"
+            + re.escape(required_heading)
+            + r"\s*#*\s*$"
+        )
+        if not re.search(heading_pattern, answer):
+            problems.append(
+                f"the reply is missing the required heading "
+                f"'{required_heading}'"
+            )
+
+    return problems
+
 class Supervisor:
     """Watches every tool call and, at the end, checks the real state of the machine."""
 
@@ -619,6 +695,7 @@ class Supervisor:
                 and not wants_answer(task)):
             problems.append("you created runnable code but never ran or checked it - verify the result "
                             "(run_command / run_tests / start_server + check_url) before reporting done")
+        problems.extend(_output_contract_problems(task, final_text))
         return not problems, passed, problems
 
     def grade(self, passed, problems) -> str:
@@ -626,5 +703,5 @@ class Supervisor:
         if problems:
             return f"⚠ needs work — {len(problems)} issue(s), {len(passed)} check(s) passed"
         if passed:
-            return f"✓ solid — {len(passed)} independent check(s) passed, no issues found"
+            return f"✓ checks passed — {len(passed)} independent check(s), no issues found"
         return "✓ done — no build artifacts to verify"

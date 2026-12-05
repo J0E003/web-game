@@ -78,7 +78,7 @@ class WorkspaceTools:
         try:
             if name == "list_files": return self.list_files(args.get("path", "."))
             if name == "list_drives": return self.list_drives()
-            if name == "read_file": return self.read_file(args["path"])
+            if name == "read_file": return self.read_file(args["path"], args.get("line_start"), args.get("line_end"))
             if name == "search_files": return self.search_files(args["query"], args.get("path", "."))
             if name == "find_folder": return self.find_folder(args["name"], args.get("start_path", "."))
             if name == "install_dependency": return self.install_dependency(args["manager"], args["package"])
@@ -135,7 +135,10 @@ class WorkspaceTools:
             if len(lines) >= 500: break
         return "\n".join(lines) or "(empty directory)"
 
-    def read_file(self, relative: str) -> str:
+    def read_file(self, relative: str, line_start: int | None = None,
+                  line_end: int | None = None) -> str:
+        if line_start is not None or line_end is not None:
+            return self.read_lines(relative, line_start or 1, line_end or 0)
         p = self.resolve_read_path(relative)
         if not p.is_file(): return f"Not a file: {relative}"
         if p.stat().st_size > MAX_FILE_BYTES:
@@ -963,8 +966,8 @@ SCHEMAS = [
         "description": "Inspect actual files/folders in the workspace. Call before claiming a file exists. Use path='.' for the root.",
         "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "read_file",
-        "description": "Read a UTF-8 text file from the workspace, up to 1 MB.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+        "description": "Read a UTF-8 text file from the workspace. Optionally specify line_start and line_end for a numbered line range. Use ranges for large files.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "line_start": {"type": "integer"}, "line_end": {"type": "integer"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "search_files",
         "description": "Search workspace text files for a literal case-insensitive string.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "path": {"type": "string"}}, "required": ["query", "path"]}}},
